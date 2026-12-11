@@ -2089,15 +2089,32 @@ Json::Value src_zhihu::ParseData(const HttpResponsePtr& pResp) const
 {
     Json::Value finalResp;
 
-    if (pResp->contentType() != CT_APPLICATION_JSON)
+    if (pResp->contentType() != CT_APPLICATION_JSON || !(pResp->jsonObject()))
     {
-        finalResp["Code"] = static_cast<int>(k500InternalServerError);
-        finalResp["Message"] = "知乎 返回内容格式错误！";
+        LOG_ERROR << "知乎 返回内容格式错误：" << pResp->contentTypeString()
+                  << " body: " << pResp->getBody().substr(0, 500);
+        // 注意：这里必须使用小写的 code/message，
+        // 调用方（Newsfeed::FetchNewData）通过 code 是否为空判断解析是否成功
+        finalResp["code"] = static_cast<int>(k500InternalServerError);
+        finalResp["message"] = "知乎 返回内容格式错误！";
+        return finalResp;
+    }
+
+    const Json::Value& root = *(pResp->jsonObject());
+    // 知乎数据开放平台返回的业务错误码，Code 不为 0 表示请求失败
+    // （例如超出每日调用次数限制、token 失效等）
+    const Json::Value& errCode = root["Code"];
+    if ((errCode.isIntegral() || errCode.isString()) && errCode.asInt() != 0)
+    {
+        LOG_ERROR << "知乎 返回错误，Code: " << errCode.asInt()
+                  << " Message: " << root["Message"].asString()
+                  << " body: " << pResp->getBody().substr(0, 500);
+        finalResp["code"] = errCode.asInt();
+        finalResp["message"] = "知乎 返回错误：" + root["Message"].asString();
         return finalResp;
     }
 
     std::string val_str;
-    const Json::Value& root = *(pResp->jsonObject());
     if (root["Data"]["Items"].isArray())
     {
         for (auto each_question : root["Data"]["Items"])
@@ -2110,6 +2127,15 @@ Json::Value src_zhihu::ParseData(const HttpResponsePtr& pResp) const
             item["mobileUrl"] = val_str;
             finalResp["data"].append(item);
         }
+    }
+
+    // 没有解析到任何数据时按失败处理，避免空数据覆盖 Redis 中已有的缓存
+    if (!finalResp["data"].isArray() || finalResp["data"].empty())
+    {
+        LOG_ERROR << "知乎 未返回数据（可能已超出每日调用次数限制），body: "
+                  << pResp->getBody().substr(0, 500);
+        finalResp["code"] = static_cast<int>(k500InternalServerError);
+        finalResp["message"] = "知乎 未返回数据（可能已超出每日调用次数限制）";
     }
 
     return finalResp;

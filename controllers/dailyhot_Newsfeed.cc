@@ -7,6 +7,25 @@
 
 using namespace dailyhot;
 
+std::mutex Newsfeed::s_failureMutex;
+std::unordered_map<std::string, Newsfeed::FetchFailure> Newsfeed::s_failures;
+
+namespace
+{
+// 读取正整数配置，缺失或非法时返回默认值
+int64_t ReadPositiveInt(const Json::Value& value, int64_t defaultValue)
+{
+    if (value.isIntegral())
+    {
+        const int64_t result = value.asInt64();
+        if (result > 0)
+            return result;
+    }
+
+    return defaultValue;
+}
+}
+
 Newsfeed::Newsfeed()
 {
     if (WebCrawler::s_allNewsSrc.empty() && app().getCustomConfig().isMember("feed_src"))
@@ -78,7 +97,6 @@ Task<> Newsfeed::GetHotList(HttpRequestPtr req,
     }
 
     std::string type_str = GetTypeId(source, param.typeVal);
-    bool applicable = false;
     nosql::RedisClientPtr redisPtr = app().getFastRedisClient(WebCrawler::s_dbName);
     if (!redisPtr)
     {
@@ -89,42 +107,30 @@ Task<> Newsfeed::GetHotList(HttpRequestPtr req,
         co_return;
     }
 
-    std::string key = type_str.empty() ? source : std::format("{}:{}", source, type_str);
-    auto result = co_await redisPtr->execCommandCoro("JSON.GET %s $.updateTime", key.c_str());
-
-    if (!result.isNil())
+    const std::string key = type_str.empty() ? source : std::format("{}:{}", source, type_str);
+    const Json::Value cached = co_await LoadCache(key);
+    // 缓存过期时间（秒），可在 custom_config 中配置，默认为一小时
+    const int64_t cacheTtl = GetCacheTtl(source);
+    bool fresh = false;
+    if (HasValidData(cached) && cached["updateTime"].isString() &&
+        cached["updateTime"].asString().length() >= 19)
     {
-        std::string lastTime = result.asString();
-        size_t len = lastTime.length();
-        // ["年-月-日 时:分:秒"]
-        const std::string timeStr = lastTime.substr(2, len-4);
-        auto date = trantor::Date::fromDbStringLocal(timeStr);
-        // 缓存半小时过期
-        if (trantor::Date::now() < date.after(3600))
-        {
-            try
-            {
-                auto value = co_await redisPtr->execCommandCoro("JSON.GET %s", key.c_str());
-
-                Json::CharReaderBuilder readFromstr;
-                std::stringstream ss(value.asString());
-                std::string parseError;
-                applicable = Json::parseFromStream(readFromstr, ss, &content, &parseError);
-            }
-            catch(const nosql::RedisException &err)
-            {
-                LOG_ERROR << "Redis execCommandCoro get failed: " << err.what();
-                content["code"] = static_cast<int>(err.code());
-                content["message"] = err.what();
-                content["name"] = key;
-            }
-        }
+        // updateTime 形如 "年-月-日 时:分:秒"
+        auto date = trantor::Date::fromDbStringLocal(cached["updateTime"].asString());
+        fresh = trantor::Date::now() < date.after(static_cast<double>(cacheTtl));
     }
 
-    if (applicable)
+    if (fresh)
+    {
+        content = cached;
         content["from"] = "cache";
+    }
     else
+    {
+        // 缓存已过期或无效时从服务端拉取最新数据；
+        // 拉取失败（例如超出接口调用次数限制）时，FetchNewData 会返回 Redis 中已有的数据
         content = co_await FetchNewData(source, type_str);
+    }
 
 	auto resp = HttpResponse::newHttpJsonResponse(content);
     callback(resp);
@@ -245,8 +251,21 @@ Task<Json::Value> Newsfeed::FetchNewData(const std::string &src, const std::stri
 
     news_src->SetParameter(type);
     std::string req_path = news_src->srcURL();
-    std::string key = src;
+    // Redis 中缓存数据对应的键
+    const std::string key = type.empty() ? src : std::format("{}:{}", src, type);
     std::string val_str;
+
+    // 上一次请求失败后，短时间内不再请求上游接口，
+    // 避免频繁请求（例如超出接口每日调用次数限制）
+    Json::Value lastError;
+    int64_t retryAfter = 0;
+    if (InRetryCooldown(key, lastError, retryAfter))
+    {
+        LOG_INFO << key << " 上次请求失败，" << retryAfter << " 秒后重试";
+        lastError["retryAfter"] = static_cast<Json::Int64>(retryAfter);
+        co_return co_await FallbackToCache(key, lastError);
+    }
+
 LOG_INFO << "URL: " << req_path;
     auto client = CreateHttpClient(req_path);
 
@@ -262,39 +281,52 @@ LOG_INFO << "URL: " << req_path;
             respData = news_src->ParseData(resp);
             if (respData["code"].isNull())
             {
-                respData["code"] = 200;
-                respData["message"] = "获取成功";
-                respData["from"] = "server";
-                respData["total"] = respData["data"].size();
-                respData["updateTime"] = trantor::Date::now().toDbStringLocal();
-                if (WebCrawler::s_allNewsSrc.at(src).isMember("categories"))
+                if (!HasValidData(respData))
                 {
-                    const Json::Value& categories = WebCrawler::s_allNewsSrc.at(src)["categories"];
-                    if (categories.isArray() && !categories.empty() &&
-                        categories.front().isObject() && !type.empty())
+                    // 空数据不写入缓存，避免覆盖 Redis 中已有的数据
+                    LOG_ERROR << "从" << req_path << "获取到的数据为空: "
+                              << resp->getBody().substr(0, 500);
+                    respData["code"] = static_cast<int>(k500InternalServerError);
+                    respData["message"] = std::format("从{}获取到的数据为空", req_path);
+                }
+                else
+                {
+                    respData["code"] = 200;
+                    respData["message"] = "获取成功";
+                    respData["from"] = "server";
+                    respData["total"] = respData["data"].size();
+                    respData["updateTime"] = trantor::Date::now().toDbStringLocal();
+                    if (WebCrawler::s_allNewsSrc.at(src).isMember("categories"))
                     {
-                        for (const auto& item : categories)
+                        const Json::Value& categories = WebCrawler::s_allNewsSrc.at(src)["categories"];
+                        if (categories.isArray() && !categories.empty() &&
+                            categories.front().isObject() && !type.empty())
                         {
-                            if (item.isMember(type))
+                            for (const auto& item : categories)
                             {
-                                val_str = item[type].asString();
-                                break;
+                                if (item.isMember(type))
+                                {
+                                    val_str = item[type].asString();
+                                    break;
+                                }
                             }
                         }
                     }
+
+                    if (val_str.empty() && WebCrawler::s_allNewsSrc.at(src).isMember("title"))
+                        val_str = WebCrawler::s_allNewsSrc.at(src)["title"].asString();
+
+                    respData["subtitle"] = val_str;
+                    respData["source"] = src;
+                    news_src->Save(key, respData);
                 }
-
-                if (val_str.empty() && WebCrawler::s_allNewsSrc.at(src).isMember("title"))
-                    val_str = WebCrawler::s_allNewsSrc.at(src)["title"].asString();
-
-                respData["subtitle"] = val_str;
-                respData["source"] = src;
-                key = type.empty() ? src : std::format("{}:{}", src, type);
-                news_src->Save(key, respData);
             }
         }
         else
         {
+            LOG_ERROR << "请求" << req_path << "失败，状态码: "
+                      << resp->getStatusCode() << " body: "
+                      << resp->getBody().substr(0, 500);
             respData["code"] = static_cast<int>(resp->getStatusCode());
             respData["message"] = std::format("获取{}失败", req_path);
         }
@@ -304,10 +336,132 @@ LOG_INFO << "URL: " << req_path;
         LOG_ERROR << "获取原始信息出错: " << e.what();
         respData["code"] = static_cast<int>(e.code());
         respData["message"] = e.what();
-        respData["name"] = key;
+        respData["name"] = src;
     }
 
+    // 获取不到新数据时（例如超出接口每日调用次数限制），
+    // 记录失败时间，短时间内不再请求上游接口，
+    // 并返回 Redis 中已有的数据，而不是空数据
+    if (!HasValidData(respData))
+    {
+        LOG_WARN << "获取" << key << "新数据失败（"
+                 << respData["message"].asString() << "）";
+        RecordFailure(key, respData);
+        co_return co_await FallbackToCache(key, respData);
+    }
+
+    ClearFailure(key);
     co_return respData;
+}
+
+Task<Json::Value> Newsfeed::FallbackToCache(const std::string& key, 
+                                            const Json::Value& errorResp) const
+{
+    Json::Value cached = co_await LoadCache(key);
+    if (HasValidData(cached))
+    {
+        cached["from"] = "cache";
+        cached["stale"] = true;
+        co_return cached;
+    }
+
+    co_return errorResp;
+}
+
+int64_t Newsfeed::GetRetryInterval()
+{
+    return ReadPositiveInt(app().getCustomConfig()["retry_interval"], 300);
+}
+
+int64_t Newsfeed::GetCacheTtl(const std::string& src) const
+{
+    const auto iter = WebCrawler::s_allNewsSrc.find(src);
+    if (iter != WebCrawler::s_allNewsSrc.end())
+    {
+        // 单个来源的缓存时间
+        const Json::Value& srcConfig = iter->second;
+        const int64_t ttl = ReadPositiveInt(srcConfig["cache_ttl"], 0);
+        if (ttl > 0)
+            return ttl;
+    }
+
+    // 所有来源的默认值
+    return ReadPositiveInt(app().getCustomConfig()["cache_ttl"], 3600);
+}
+
+bool Newsfeed::InRetryCooldown(const std::string& key, 
+                               Json::Value& lastError, int64_t& retryAfter)
+{
+    const auto interval = std::chrono::seconds(GetRetryInterval());
+    std::lock_guard<std::mutex> lock(s_failureMutex);
+    auto iter = s_failures.find(key);
+    if (iter == s_failures.end())
+        return false;
+
+    // 冷却时间已过，允许重新请求上游接口
+    const auto elapsed = std::chrono::steady_clock::now() - iter->second.failTime;
+    if (elapsed >= interval)
+    {
+        s_failures.erase(iter);
+        return false;
+    }
+
+    lastError = iter->second.error;
+    // 剩余秒数向上取整
+    retryAfter = std::chrono::duration_cast<std::chrono::seconds>(
+        interval - elapsed + std::chrono::milliseconds(999)).count();
+    return true;
+}
+
+void Newsfeed::RecordFailure(const std::string& key, const Json::Value& errorResp)
+{
+    std::lock_guard<std::mutex> lock(s_failureMutex);
+    s_failures[key] = FetchFailure{std::chrono::steady_clock::now(), errorResp};
+}
+
+void Newsfeed::ClearFailure(const std::string& key)
+{
+    std::lock_guard<std::mutex> lock(s_failureMutex);
+    s_failures.erase(key);
+}
+
+Task<Json::Value> Newsfeed::LoadCache(const std::string& key) const
+{
+    Json::Value cached;
+    nosql::RedisClientPtr redisPtr = app().getFastRedisClient(WebCrawler::s_dbName);
+    if (!redisPtr)
+    {
+        LOG_ERROR << "连接Redis失败！";
+        co_return cached;
+    }
+
+    try
+    {
+        auto result = co_await redisPtr->execCommandCoro("JSON.GET %s", key.c_str());
+        if (result.isNil())
+            co_return cached;
+
+        Json::CharReaderBuilder readFromstr;
+        std::stringstream ss(result.asString());
+        std::string parseError;
+        if (!Json::parseFromStream(readFromstr, ss, &cached, &parseError))
+        {
+            LOG_ERROR << "解析Redis缓存" << key << "失败: " << parseError;
+            cached = Json::Value();
+        }
+    }
+    catch (const nosql::RedisException &err)
+    {
+        LOG_ERROR << "Redis execCommandCoro get failed: " << err.what();
+        cached = Json::Value();
+    }
+
+    co_return cached;
+}
+
+bool Newsfeed::HasValidData(const Json::Value& content)
+{
+    return content.isObject() && content["data"].isArray() && !content["data"].empty();
 }
 
 std::string Newsfeed::GetTypeId(const std::string& src, int type_val) const

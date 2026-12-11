@@ -131,6 +131,10 @@ void WebCrawler::UpdateCache()
     if (m_newData.data["from"].asString() == "cache")
         return;
 
+    // 空数据不写入缓存，避免覆盖 Redis 中已有的数据
+    if (!m_newData.data["data"].isArray() || m_newData.data["data"].empty())
+        return;
+
  LOG_INFO << "UpdateCache: " << m_newData.key;
     Json::StreamWriterBuilder wbuilder;
     wbuilder["indentation"] = "\t";

@@ -564,6 +564,10 @@
     //custom_config: custom configuration for users. This object can be get by the app().getCustomConfig() method.
     "custom_config": {
         "hitokoto_storage": "/srv/http/dynamic/data/hitokoto/",
+        // 请求上游接口失败后的重试间隔（秒），冷却时间内直接返回 Redis 中的缓存数据
+        "retry_interval": 300,
+        // 所有来源的默认缓存时间（秒），单个来源可用 feed_src[].cache_ttl 覆盖
+        "cache_ttl": 3600,
         "realm": "drogonRealm",
         "opaque": "drogonOpaque",
         "credentials": [
@@ -802,7 +806,9 @@
                 "class": "zhihu",
                 "name": "知乎",
                 "title": "热榜",
-                "src_url": "https://www.zhihu.com/api/v4/feed/topstory/hot-lists/total?limit=20"
+                "src_url": "https://www.zhihu.com/api/v4/feed/topstory/hot-lists/total?limit=20",
+                // 缓存时间（秒）：6 小时，调长可减少对上游接口的调用次数
+                "cache_ttl": 21600
             }
         ]
     }
